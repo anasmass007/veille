@@ -1,0 +1,103 @@
+name: Veille Benin Tours
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/20 * * * *"   # filet de securite : garde toujours un passage en file d'attente
+
+concurrency:
+  group: veille-benin
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  veille:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Surveiller voyage.benin.bj toutes les 10 secondes
+        env:
+          TOPIC: benin-d134754124
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          cat > veille.py <<'EOF'
+          import os, time, hashlib, html, re, unicodedata, urllib.request, subprocess
+
+          URL = os.environ.get("URL", "https://voyage.benin.bj/")
+          TOPIC = os.environ["TOPIC"]
+          NTFY = os.environ.get("NTFY", "https://ntfy.sh/")
+          INTERVAL = int(os.environ.get("INTERVAL", "10"))
+          DUREE = int(os.environ.get("DUREE", str(5 * 3600 + 50 * 60)))
+          MOT = "bientot disponible"
+
+          def notifier(titre, message, prio="urgent"):
+              req = urllib.request.Request(NTFY + TOPIC, data=message.encode("utf-8"), method="POST")
+              req.add_header("Title", titre)
+              req.add_header("Priority", prio)
+              req.add_header("Tags", "airplane,rotating_light")
+              req.add_header("Click", URL)
+              for _ in range(3):
+                  try:
+                      urllib.request.urlopen(req, timeout=10).read()
+                      return
+                  except Exception as e:
+                      print("ntfy erreur:", e)
+                      time.sleep(2)
+
+          def lire():
+              req = urllib.request.Request(URL, headers={
+                  "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                  "Cache-Control": "no-cache",
+                  "Accept-Language": "fr-FR,fr;q=0.9",
+              })
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  brut = r.read().decode("utf-8", "ignore")
+              txt = html.unescape(brut)
+              txt = unicodedata.normalize("NFKD", txt)
+              txt = "".join(c for c in txt if not unicodedata.combining(c)).lower()
+              visible = re.sub(r"<script.*?</script>|<style.*?</style>", " ", txt, flags=re.S)
+              visible = re.sub(r"<[^>]+>", " ", visible)
+              visible = re.sub(r"\s+", " ", visible).strip()
+              return txt, hashlib.sha256(visible.encode()).hexdigest()
+
+          def alerte(raison):
+              for i in range(3):
+                  notifier("BENIN TOURS : LE SITE A CHANGE", raison + " -> Ouvre voyage.benin.bj MAINTENANT")
+                  time.sleep(20)
+              # arrete la veille pour ne pas te spammer
+              subprocess.run(["gh", "workflow", "disable", "Veille Benin Tours", "--repo", os.environ.get("REPO", "")])
+
+          debut = time.time()
+          txt, ref = lire()
+          mode_mot = MOT in txt
+          print("Demarrage. Mot-cle present dans le HTML :", mode_mot)
+          if os.environ.get("EVENT") == "workflow_dispatch":
+              mode = "mot-cle 'bientot disponible'" if mode_mot else "detection de changement (mot-cle absent du HTML)"
+              notifier("Veille active", "Verification toutes les %ss. Mode : %s" % (INTERVAL, mode), "default")
+
+          erreurs = 0
+          while time.time() - debut < DUREE:
+              time.sleep(INTERVAL)
+              try:
+                  txt, h = lire()
+                  erreurs = 0
+              except Exception as e:
+                  erreurs += 1
+                  print("erreur lecture:", e)
+                  if erreurs == 6:
+                      notifier("Benin Tours inaccessible", "Le site ne repond plus depuis 1 min : possible ouverture / afflux. Va verifier.", "high")
+                  continue
+              if mode_mot and MOT not in txt:
+                  alerte("Le message 'bientot disponible' a disparu.")
+                  break
+              if not mode_mot and h != ref:
+                  alerte("Le contenu de la page a change.")
+                  break
+          print("Fin du passage.")
+          EOF
+          python3 veille.py
